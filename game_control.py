@@ -12,7 +12,7 @@ warnings.filterwarnings("ignore")
 
 # Configuração de segurança e delay do PyAutoGUI
 pyautogui.FAILSAFE = False
-pyautogui.PAUSE = 0.03  # Pequena pausa padrão entre comandos do PyAutoGUI
+pyautogui.PAUSE = 0.02  # Pausa curta entre comandos do PyAutoGUI
 
 # Carrega o modelo treinado
 MODEL_PATH = "hand_model.pkl"
@@ -28,9 +28,15 @@ modelo = joblib.load(MODEL_PATH)
 print("Modelo carregado com sucesso!")
 print(f"Classes do modelo: {list(modelo.classes_)}")
 
-if "apontar_esquerda" not in modelo.classes_ or "apontar_direita" not in modelo.classes_:
+if (
+    "apontar_esquerda" not in modelo.classes_
+    or "apontar_direita" not in modelo.classes_
+):
   print("\n[AVISO] O modelo atual ainda contem as classes antigas.")
-  print("Lembre-se de rodar 'collect_data.py' e 'train_model.py' para registrar os novos gestos.\n")
+  print(
+      "Lembre-se de rodar 'collect_data.py' e 'train_model.py' para registrar"
+      " os novos gestos.\n"
+  )
 
 # Configurações da Câmera (otimizadas para menor atraso)
 CAMERA_INDEX = 0
@@ -82,13 +88,18 @@ conexoes = [
     (0, 17),
 ]
 
-DELAY_COMANDO = 0.12  # Intervalo mínimo (em segundos) entre ações
+# Configurações de controle e pulo
+DELAY_COMANDO = 0.12  # Intervalo mínimo (em segundos) entre ações de movimento
+TOLERANCIA_INCERTEZA_PULO = 0.15  # Evita soltar o pulo em oscilações rápidas de confiança
+TECLAS_PULO = ("space", "up")  # Ajuste conforme o jogo (ex.: ("space",) ou ("up",))
+
 ultimo_comando_tempo = 0.0
+ultimo_pulo_confirmado_tempo = 0.0
 tecla_atual = None
+pulando = False
 
 inicio = time.monotonic()
 ultimo_timestamp = 0
-gesto_anterior = None
 texto_status = "Iniciando..."
 texto_acao = "PARADO"
 
@@ -96,13 +107,32 @@ print("\nIniciando controle por gestos...")
 print("Pressione 'Q' na janela do OpenCV para sair.")
 
 
-def soltar_tecla_atual():
+def soltar_tecla_atual(forcar=False):
   global tecla_atual
   if tecla_atual is not None:
     pyautogui.keyUp(tecla_atual)
     tecla_atual = None
-  pyautogui.keyUp("right")
-  pyautogui.keyUp("left")
+  if forcar:
+    pyautogui.keyUp("right")
+    pyautogui.keyUp("left")
+
+
+def iniciar_pulo():
+  global pulando
+  if not pulando:
+    for tecla in TECLAS_PULO:
+      pyautogui.keyDown(tecla)
+    pulando = True
+    return True
+  return False
+
+
+def soltar_pulo(forcar=False):
+  global pulando
+  if pulando or forcar:
+    for tecla in TECLAS_PULO:
+      pyautogui.keyUp(tecla)
+    pulando = False
 
 
 try:
@@ -165,52 +195,61 @@ try:
         if confianca > 0.65:
           texto_status = f"Gesto: {predicao} ({confianca * 100:.1f}%)"
 
-          # PULO: Mao fechada (disparo imediato ao fechar a mao)
+          # PULO: Mao fechada (mantem pressionado enquanto o gesto durar)
           if predicao == "fechada":
             soltar_tecla_atual()
-            if gesto_anterior != "fechada":
-              # Envia 'space' (e 'up' para jogos tipo Subway Surfers)
-              pyautogui.press("space")
-              pyautogui.press("up")
-              print(">>> PULO ACIONADO!")
-            texto_acao = "PULO [Espaco / Up]"
+            if iniciar_pulo():
+              print(f">>> PULO INICIADO! (confianca: {confianca:.2f})")
+            ultimo_pulo_confirmado_tempo = agora
+            texto_acao = "PULANDO [Espaco / Up]"
 
-          elif (agora - ultimo_comando_tempo) >= DELAY_COMANDO:
-            # Movimento para DIREITA
-            if predicao in ["apontar_direita", "dois_dedos"]:
-              if tecla_atual != "right":
-                pyautogui.keyUp("left")
-                pyautogui.keyDown("right")
-                tecla_atual = "right"
-              ultimo_comando_tempo = agora
-              texto_acao = "DIREITA [->]"
+          else:
+            soltar_pulo()
 
-            # Movimento para ESQUERDA
-            elif predicao in ["apontar_esquerda", "indicador"]:
-              if tecla_atual != "left":
-                pyautogui.keyUp("right")
-                pyautogui.keyDown("left")
-                tecla_atual = "left"
-              ultimo_comando_tempo = agora
-              texto_acao = "ESQUERDA [<-]"
+            if (agora - ultimo_comando_tempo) >= DELAY_COMANDO:
+              # Movimento para DIREITA
+              if predicao in ["apontar_direita", "dois_dedos"]:
+                if tecla_atual != "right":
+                  pyautogui.keyUp("left")
+                  pyautogui.keyDown("right")
+                  tecla_atual = "right"
+                ultimo_comando_tempo = agora
+                texto_acao = "DIREITA [->]"
 
-            # NEUTRO / PARADO: Mao aberta
-            elif predicao == "aberta":
-              soltar_tecla_atual()
-              texto_acao = "PARADO (Neutro)"
+              # Movimento para ESQUERDA
+              elif predicao in ["apontar_esquerda", "indicador"]:
+                if tecla_atual != "left":
+                  pyautogui.keyUp("right")
+                  pyautogui.keyDown("left")
+                  tecla_atual = "left"
+                ultimo_comando_tempo = agora
+                texto_acao = "ESQUERDA [<-]"
 
-            else:
-              soltar_tecla_atual()
-              texto_acao = "PARADO"
+              # NEUTRO / PARADO: Mao aberta
+              elif predicao == "aberta":
+                soltar_tecla_atual()
+                texto_acao = "PARADO (Neutro)"
 
-          gesto_anterior = predicao
+              else:
+                soltar_tecla_atual()
+                texto_acao = "PARADO"
         else:
-          texto_status = "Incerto..."
+          texto_status = f"Incerto ({predicao}: {confianca * 100:.1f}%)"
           soltar_tecla_atual()
-          texto_acao = "PARADO"
+          # Mantém o pulo durante oscilações rápidas de confiança
+          if (
+              pulando
+              and (agora - ultimo_pulo_confirmado_tempo)
+              < TOLERANCIA_INCERTEZA_PULO
+          ):
+            texto_acao = "PULANDO [Espaco / Up]"
+          else:
+            soltar_pulo()
+            texto_acao = "PARADO"
       else:
         texto_status = "Nenhuma mao detectada"
         soltar_tecla_atual()
+        soltar_pulo()
         texto_acao = "PARADO"
 
       # Exibe informações na janela do vídeo
@@ -238,7 +277,8 @@ try:
       if cv2.waitKey(1) & 0xFF == ord("q"):
         break
 finally:
-  soltar_tecla_atual()
+  soltar_tecla_atual(forcar=True)
+  soltar_pulo(forcar=True)
   camera.release()
   cv2.destroyAllWindows()
   print("Encerrado.")
