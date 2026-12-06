@@ -57,7 +57,7 @@ RunningMode = mp.tasks.vision.RunningMode
 options = HandLandmarkerOptions(
     base_options=BaseOptions(model_asset_path=TASK_PATH),
     running_mode=RunningMode.VIDEO,
-    num_hands=1,
+    num_hands=2,
     min_hand_detection_confidence=0.5,
     min_hand_presence_confidence=0.5,
     min_tracking_confidence=0.5,
@@ -92,16 +92,20 @@ conexoes = [
 DELAY_COMANDO = 0.12  # Intervalo mínimo (em segundos) entre ações de movimento
 TOLERANCIA_INCERTEZA_PULO = 0.15  # Evita soltar o pulo em oscilações rápidas de confiança
 TECLAS_PULO = ("space", "up")  # Ajuste conforme o jogo (ex.: ("space",) ou ("up",))
+TECLA_SECUNDARIA = "z"  # Tecla segurada quando a segunda mão estiver fechada
 
 ultimo_comando_tempo = 0.0
 ultimo_pulo_confirmado_tempo = 0.0
 tecla_atual = None
 pulando = False
+segurando_z = False
+pulso_principal = None
 
 inicio = time.monotonic()
 ultimo_timestamp = 0
 texto_status = "Iniciando..."
 texto_acao = "PARADO"
+texto_mao_secundaria = "Mao 2: Nenhuma"
 
 print("\nIniciando controle por gestos...")
 print("Pressione 'Q' na janela do OpenCV para sair.")
@@ -135,6 +139,81 @@ def soltar_pulo(forcar=False):
     pulando = False
 
 
+def segurar_z():
+  global segurando_z
+  if not segurando_z:
+    pyautogui.keyDown(TECLA_SECUNDARIA)
+    segurando_z = True
+    return True
+  return False
+
+
+def soltar_z(forcar=False):
+  global segurando_z
+  if segurando_z or forcar:
+    pyautogui.keyUp(TECLA_SECUNDARIA)
+    segurando_z = False
+
+
+def desenhar_mao(frame, landmarks, cor_pontos=(0, 255, 0), cor_linhas=(255, 0, 0)):
+  altura, largura, _ = frame.shape
+  pontos_tela = []
+  for p in landmarks:
+    px = int(p.x * largura)
+    py = int(p.y * altura)
+    pontos_tela.append((px, py))
+    cv2.circle(frame, (px, py), 4, cor_pontos, -1)
+
+  for a, b in conexoes:
+    cv2.line(frame, pontos_tela[a], pontos_tela[b], cor_linhas, 2)
+
+
+def prever_gesto(landmarks):
+  pulso = landmarks[0]
+  escala = max(
+      max(abs(p.x - pulso.x), abs(p.y - pulso.y)) for p in landmarks
+  )
+  escala = max(escala, 0.0001)
+
+  dados = []
+  for p in landmarks:
+    x = (p.x - pulso.x) / escala
+    y = (p.y - pulso.y) / escala
+    z = (p.z - pulso.z) / escala
+    dados.extend([x, y, z])
+
+  predicao = modelo.predict([dados])[0]
+  probabilidades = modelo.predict_proba([dados])[0]
+  confianca = max(probabilidades)
+  return predicao, confianca
+
+
+def separar_maos(maos_detectadas):
+  """Define qual é a mão principal e qual é a segunda mão."""
+  global pulso_principal
+  if len(maos_detectadas) == 1:
+    mao_principal = maos_detectadas[0]
+    mao_secundaria = None
+  else:
+    mao0, mao1 = maos_detectadas[0], maos_detectadas[1]
+    if pulso_principal is not None:
+      d0 = (mao0[0].x - pulso_principal[0]) ** 2 + (mao0[0].y - pulso_principal[1]) ** 2
+      d1 = (mao1[0].x - pulso_principal[0]) ** 2 + (mao1[0].y - pulso_principal[1]) ** 2
+      if d0 <= d1:
+        mao_principal, mao_secundaria = mao0, mao1
+      else:
+        mao_principal, mao_secundaria = mao1, mao0
+    else:
+      # Se duas mãos aparecerem juntas de início, prioriza a da direita na tela
+      if mao0[0].x >= mao1[0].x:
+        mao_principal, mao_secundaria = mao0, mao1
+      else:
+        mao_principal, mao_secundaria = mao1, mao0
+
+  pulso_principal = (mao_principal[0].x, mao_principal[0].y)
+  return mao_principal, mao_secundaria
+
+
 try:
   with HandLandmarker.create_from_options(options) as detector:
     while True:
@@ -156,40 +235,13 @@ try:
       resultado = detector.detect_for_video(imagem_mp, timestamp)
 
       if resultado.hand_landmarks:
-        landmarks = resultado.hand_landmarks[0]
-        altura, largura, _ = frame.shape
+        mao_principal, mao_secundaria = separar_maos(resultado.hand_landmarks)
 
-        # Desenha os pontos e conexões na tela
-        pontos_tela = []
-        for p in landmarks:
-          px = int(p.x * largura)
-          py = int(p.y * altura)
-          pontos_tela.append((px, py))
-          cv2.circle(frame, (px, py), 4, (0, 255, 0), -1)
+        # Desenha e classifica a mão principal (movimento / pulo)
+        desenhar_mao(frame, mao_principal)
+        predicao, confianca = prever_gesto(mao_principal)
 
-        for a, b in conexoes:
-          cv2.line(frame, pontos_tela[a], pontos_tela[b], (255, 0, 0), 2)
-
-        # Normaliza os dados para o modelo
-        pulso = landmarks[0]
-        escala = max(
-            max(abs(p.x - pulso.x), abs(p.y - pulso.y)) for p in landmarks
-        )
-        escala = max(escala, 0.0001)
-
-        dados = []
-        for p in landmarks:
-          x = (p.x - pulso.x) / escala
-          y = (p.y - pulso.y) / escala
-          z = (p.z - pulso.z) / escala
-          dados.extend([x, y, z])
-
-        # Predição com o modelo treinado
-        predicao = modelo.predict([dados])[0]
-        probabilidades = modelo.predict_proba([dados])[0]
-        confianca = max(probabilidades)
-
-        # --- AÇÕES PARA O JOGO ---
+        # --- AÇÕES PARA O JOGO (MÃO PRINCIPAL) ---
         agora = time.monotonic()
 
         if confianca > 0.65:
@@ -246,11 +298,42 @@ try:
           else:
             soltar_pulo()
             texto_acao = "PARADO"
+
+        # --- SEGUNDA MÃO (TECLA Z) ---
+        if mao_secundaria is not None:
+          desenhar_mao(
+              frame,
+              mao_secundaria,
+              cor_pontos=(0, 165, 255),
+              cor_linhas=(255, 255, 0),
+          )
+          pred_sec, conf_sec = prever_gesto(mao_secundaria)
+          if conf_sec > 0.65:
+            if pred_sec == "fechada":
+              if segurar_z():
+                print(f">>> TECLA Z SEGURADA! (confianca: {conf_sec:.2f})")
+              texto_mao_secundaria = (
+                  f"Mao 2: fechada ({conf_sec * 100:.0f}%) -> [Z]"
+              )
+            else:
+              soltar_z()
+              texto_mao_secundaria = (
+                  f"Mao 2: {pred_sec} ({conf_sec * 100:.0f}%)"
+              )
+          else:
+            soltar_z()
+            texto_mao_secundaria = "Mao 2: Incerto"
+        else:
+          soltar_z()
+          texto_mao_secundaria = "Mao 2: Nenhuma"
       else:
+        pulso_principal = None
         texto_status = "Nenhuma mao detectada"
         soltar_tecla_atual()
         soltar_pulo()
+        soltar_z()
         texto_acao = "PARADO"
+        texto_mao_secundaria = "Mao 2: Nenhuma"
 
       # Exibe informações na janela do vídeo
       cv2.putText(
@@ -271,6 +354,15 @@ try:
           (255, 255, 0),
           2,
       )
+      cv2.putText(
+          frame,
+          texto_mao_secundaria,
+          (10, 100),
+          cv2.FONT_HERSHEY_SIMPLEX,
+          0.65,
+          (0, 165, 255),
+          2,
+      )
       cv2.imshow("Hand Controller - Jogo", frame)
 
       # Fecha se apertar 'q'
@@ -279,6 +371,7 @@ try:
 finally:
   soltar_tecla_atual(forcar=True)
   soltar_pulo(forcar=True)
+  soltar_z(forcar=True)
   camera.release()
   cv2.destroyAllWindows()
   print("Encerrado.")
